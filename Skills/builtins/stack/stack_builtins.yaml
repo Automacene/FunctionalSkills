@@ -79,7 +79,8 @@ spec:
   output:
   - name: results
     type: array
-    description: 'op_on, fan_out: Each reply message, in item order (null where none came).'
+    description: 'op_on, fan_out: Each reply message, in item order (null where none came). fan_out: an item whose
+      service failed is {error: {category, message, source}}, from the failure notice.'
   - name: errors
     type: array
     description: 'op_on: For each failed call, its index and why.'

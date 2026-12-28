@@ -8,6 +8,7 @@ import uuid
 import requests
 
 SOURCE = "stack_builtins"
+FAILURES = "daegon-failures"  # where a service's link tells a requester its request failed (plain JSON)
 # Where a nuclio function answers on the DAEGON network
 FUNCTION_URL = os.getenv("NUCLIO_FUNCTION_URL", "http://nuclio-nuclio-{name}:8080")
 
@@ -62,7 +63,7 @@ def _fan_out(data, topic, reply_topic, target, items, shared, delay, timeout, co
     from confluent_kafka.serialization import MessageField, SerializationContext
     consumer = Consumer({"bootstrap.servers": data.bootstrap, "group.id": f"{SOURCE}_{uuid.uuid4().hex[:8]}",
                          "auto.offset.reset": "latest", "enable.auto.commit": False})
-    consumer.subscribe([reply_topic])
+    consumer.subscribe([reply_topic, FAILURES])  # a failed item's service tells its requester there, not by a reply
     deadline = time.time() + 30
     while not consumer.assignment() and time.time() < deadline:
         consumer.poll(0.2)  # a reply sent before the consumer is assigned would be missed
@@ -89,6 +90,12 @@ def _fan_out(data, topic, reply_topic, target, items, shared, delay, timeout, co
         while waiting and time.time() < deadline:
             message = consumer.poll(1.0)
             if message is None or message.error():
+                continue
+            if message.topic() == FAILURES:  # plain JSON, for every requester: only this call's matter
+                failure = json.loads(message.value())
+                index = waiting.pop(failure.get("callId"), None)
+                if index is not None:
+                    results[index] = {"error": {key: failure.get(key) for key in ("category", "message", "source")}}
                 continue
             reply = json.loads(message.value()[5:])  # skip the schema registry's 5-byte header
             index = waiting.pop((reply.get("metadata") or {}).get("callId"), None)
