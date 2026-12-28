@@ -1,0 +1,209 @@
+apiVersion: nuclio.io/v1beta1
+kind: NuclioFunction
+metadata:
+  name: route_memory
+  labels:
+    automacene.org/category: memory
+    automacene.org/skill: route
+    automacene.org/version: 1.0.0
+  annotations:
+    automacene.org/title: Memory Routing
+    automacene.org/authors: Codie Petersen <codie@asteres-technologies.com>
+spec:
+  description: 'The memory workflow''s routing: which operation of the vectors service an action is (create, update,
+    get, delete, similar, models, list), with what, and which text the embedding service turns into its vector. plan
+    before the embedding, finish after it.'
+  runtime: python:3.11
+  handler: route_memory:handler
+  minReplicas: 1
+  maxReplicas: 1
+  triggers:
+    http:
+      kind: http
+      maxWorkers: 4
+
+  # The contract: the JSON body's keys and the JSON reply's. Nuclio has no field for it and ignores these.
+  inputs:
+  - name: op
+    type: string
+    description: plan, or finish.
+  - name: action
+    type: string
+    description: 'plan: create, update, get, delete, similar, models or list.'
+    required: false
+  - name: namespace
+    type: string
+    description: 'plan: whose memories.'
+    required: false
+  - name: id
+    type: string
+    description: 'plan: the memory (create, update, get, delete).'
+    required: false
+  - name: content
+    type: string
+    description: 'plan: the memory, text or base64 (encoding); or give path.'
+    required: false
+  - name: encoding
+    type: string
+    description: 'plan: text or base64.'
+    default: text
+  - name: path
+    type: string
+    description: 'plan: where the memory is in object_store, instead of content.'
+    required: false
+  - name: mimeType
+    type: string
+    description: 'plan: what the memory is.'
+    default: text/plain
+  - name: embed
+    type: string
+    description: 'plan: the text it is found by; the content when that is text and this is not given.'
+    required: false
+  - name: attributes
+    type: object
+    description: 'plan: anything kept with it.'
+    default: {}
+  - name: query
+    type: string
+    description: 'plan, similar: the text to search by.'
+    required: false
+  - name: k
+    type: integer
+    description: 'plan, similar: how many to answer.'
+    default: 5
+  - name: after
+    type: string
+    description: 'plan, list: start after this id.'
+    default: ''
+  - name: limit
+    type: integer
+    description: 'plan, list: how many ids at most.'
+    default: 1000
+  - name: plan
+    type: object
+    description: 'finish: what plan answered as plan.'
+    required: false
+  - name: embedding
+    type: object
+    description: 'finish: the embedding service''s reply to plan''s texts.'
+    required: false
+  output:
+  - name: plan
+    type: object
+    description: 'plan: the operation, its params, and whether it waits for a vector.'
+  - name: texts
+    type: array
+    description: 'plan: the text to embed, or none.'
+  - name: operation
+    type: string
+    description: 'finish: the operation to call (vectors.put, ...).'
+  - name: params
+    type: object
+    description: 'finish: its params, with the vector and its model when it has one.'
+  examples:
+  - input:
+      op: plan
+      action: create
+      namespace: notes
+      id: m1
+      content: Cats purr.
+    output:
+      plan:
+        operation: vectors.put
+        params:
+          namespace: notes
+          id: m1
+          embed: Cats purr.
+          encoding: text
+          mimeType: text/plain
+          attributes: {}
+          overwrite: false
+          content: Cats purr.
+        embed: true
+      texts:
+      - Cats purr.
+  - input:
+      op: plan
+      action: get
+      namespace: notes
+      id: m1
+    output:
+      plan:
+        operation: vectors.get
+        params:
+          namespace: notes
+          id: m1
+        embed: false
+      texts: []
+  - input:
+      op: plan
+      action: similar
+      namespace: notes
+      query: what purrs
+      k: 2
+    output:
+      plan:
+        operation: vectors.nearest
+        params:
+          namespace: notes
+          k: 2
+        embed: true
+      texts:
+      - what purrs
+  - input:
+      op: plan
+      action: create
+      namespace: notes
+      id: img
+      path: files/cat.png
+      mimeType: image/png
+    status: 400
+  - input:
+      op: finish
+      plan:
+        operation: vectors.nearest
+        params:
+          namespace: notes
+          k: 2
+        embed: true
+      embedding:
+        embeddings:
+        - - 0.5
+          - 0.25
+        model: nomic-embed-text
+    output:
+      operation: vectors.nearest
+      params:
+        namespace: notes
+        k: 2
+        embedding:
+        - 0.5
+        - 0.25
+        model: nomic-embed-text
+  - input:
+      op: finish
+      plan:
+        operation: vectors.get
+        params:
+          namespace: notes
+          id: m1
+        embed: false
+      embedding:
+        embeddings: []
+        model: nomic-embed-text
+    output:
+      operation: vectors.get
+      params:
+        namespace: notes
+        id: m1
+  - input:
+      op: plan
+      action: get
+      namespace: notes
+      id: ''
+    status: 400
+  - input:
+      op: plan
+      action: forget
+      namespace: notes
+    status: 400
