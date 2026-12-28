@@ -8,11 +8,12 @@ embedding service turns into its vector. Two operations (op), one before the emb
 
 Actions: create (fails as a conflict when the id is there), update (replaces it, or makes it), get, delete,
 similar (query: the text to search by), models (which models' folders the namespace has), list (its ids).
-A memory is searched by `embed`: the content itself when it is text, otherwise it must be given.
+A memory is searched by `embed`: the content itself when it is text, otherwise it must be given. An empty string
+counts as not given.
 """
 import json
 
-SERVICE = "sys/vectors"
+SERVICE = "vectors"  # the alias the memory workflow gives sys/vectors
 ACTIONS = ("create", "update", "get", "delete", "similar", "models", "list")
 
 
@@ -87,8 +88,9 @@ _REQUIRED = object()
 
 
 def _input(body, name, kind=None, default=_REQUIRED):
-    """One input from the body: required unless a default is given, and of `kind` when one is given."""
-    if body.get(name) is None:
+    """One input from the body: required unless a default is given, and of `kind` when one is given. An empty string
+    is not given: a workflow's inputs cannot be left out, so the memory workflow's default to it."""
+    if body.get(name) is None or body.get(name) == "":
         if default is _REQUIRED:
             raise BadRequest(f"'{name}' is required")
         return default

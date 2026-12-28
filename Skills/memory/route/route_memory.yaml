@@ -96,7 +96,7 @@ spec:
     description: 'plan: the text to embed, or none.'
   - name: operation
     type: string
-    description: 'finish: the operation to call (sys/vectors.put, ...).'
+    description: 'finish: the operation to call (vectors.put, ...).'
   - name: params
     type: object
     description: 'finish: its params, with the vector and its model when it has one.'
@@ -109,7 +109,7 @@ spec:
       content: Cats purr.
     output:
       plan:
-        operation: sys/vectors.put
+        operation: vectors.put
         params:
           namespace: notes
           id: m1
@@ -129,7 +129,7 @@ spec:
       id: m1
     output:
       plan:
-        operation: sys/vectors.get
+        operation: vectors.get
         params:
           namespace: notes
           id: m1
@@ -143,7 +143,7 @@ spec:
       k: 2
     output:
       plan:
-        operation: sys/vectors.nearest
+        operation: vectors.nearest
         params:
           namespace: notes
           k: 2
@@ -161,7 +161,7 @@ spec:
   - input:
       op: finish
       plan:
-        operation: sys/vectors.nearest
+        operation: vectors.nearest
         params:
           namespace: notes
           k: 2
@@ -172,7 +172,7 @@ spec:
           - 0.25
         model: nomic-embed-text
     output:
-      operation: sys/vectors.nearest
+      operation: vectors.nearest
       params:
         namespace: notes
         k: 2
@@ -183,7 +183,7 @@ spec:
   - input:
       op: finish
       plan:
-        operation: sys/vectors.get
+        operation: vectors.get
         params:
           namespace: notes
           id: m1
@@ -192,10 +192,16 @@ spec:
         embeddings: []
         model: nomic-embed-text
     output:
-      operation: sys/vectors.get
+      operation: vectors.get
       params:
         namespace: notes
         id: m1
+  - input:
+      op: plan
+      action: get
+      namespace: notes
+      id: ''
+    status: 400
   - input:
       op: plan
       action: forget
