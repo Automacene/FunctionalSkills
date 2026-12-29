@@ -16,19 +16,12 @@ def handler(context, event):
         body = _body(event)
         op = _input(body, "op", str)
         if op not in OPS:
-            raise BadRequest(f"unknown op {op!r}; one of {', '.join(sorted(OPS))}")
+            raise FunctionalSkillError(f"unknown op {op!r}; one of {', '.join(sorted(OPS))}")
         return _reply(context, OPS[op](body, context))
-    except Answer as answer:
-        return _reply(context, answer.body, answer.status)
-    except (BadRequest, ValueError, TypeError) as e:
+    except FunctionalSkillError as e:
+        return _reply(context, e.body, e.status)
+    except (ValueError, TypeError) as e:
         return _reply(context, {"error": str(e)}, 400)
-
-
-class Answer(Exception):
-    """A reply other than 200, from inside an operation."""
-    def __init__(self, body, status):
-        super().__init__(body.get("error"))
-        self.body, self.status = body, status
 
 
 def op_get(body, context):
@@ -37,7 +30,7 @@ def op_get(body, context):
     try:
         response = requests.get(url, timeout=timeout)
     except requests.RequestException as e:
-        raise Answer({"error": f"{type(e).__name__}: {e}"}, 502)
+        raise FunctionalSkillError(f"{type(e).__name__}: {e}", 502)
     return {"text": response.text, "status": response.status_code}
 
 
@@ -111,13 +104,13 @@ def _conditions(until):
     checked = []
     for condition in conditions:
         if not isinstance(condition, dict):
-            raise BadRequest("'until' must be an object, or a list of them")
+            raise FunctionalSkillError("'until' must be an object, or a list of them")
         tests = [key for key in condition if key != "field"]
         if len(tests) != 1 or tests[0] not in CONDITIONS:
-            raise BadRequest(f"each condition in 'until' needs exactly one test, one of {', '.join(CONDITIONS)}")
+            raise FunctionalSkillError(f"each condition in 'until' needs exactly one test, one of {', '.join(CONDITIONS)}")
         if "in" in tests or "notIn" in tests:
             if not isinstance(condition[tests[0]], list):
-                raise BadRequest(f"'{tests[0]}' takes a list")
+                raise FunctionalSkillError(f"'{tests[0]}' takes a list")
         checked.append((condition.get("field", ""), tests[0], condition[tests[0]]))
     return checked
 
@@ -148,7 +141,7 @@ def op_poll(body, context):
             return {"result": reply, "attempts": attempt}
         if attempt < attempts:
             time.sleep(interval)
-    raise Answer({"error": f"the reply did not meet 'until' after {attempts} attempts"}, 504)
+    raise FunctionalSkillError(f"the reply did not meet 'until' after {attempts} attempts", 504)
 
 
 def _json(response):
@@ -181,7 +174,7 @@ def op_fan_out(body, context):
                 response = requests.request(method, url, json=params, headers=headers, timeout=timeout)
         except requests.RequestException as e:
             if not tolerated("error"):
-                raise Answer({"error": f"item {index}: {type(e).__name__}: {e}", "results": results}, 502)
+                raise FunctionalSkillError(f"item {index}: {type(e).__name__}: {e}", 502, results=results)
             results.append({"error": f"{type(e).__name__}: {e}", "status": None})
         else:
             if response.ok:
@@ -189,7 +182,7 @@ def op_fan_out(body, context):
             elif tolerated(response.status_code):
                 results.append({"error": f"HTTP {response.status_code}", "status": response.status_code})
             else:
-                raise Answer({"error": f"item {index}: HTTP {response.status_code}", "results": results}, 502)
+                raise FunctionalSkillError(f"item {index}: HTTP {response.status_code}", 502, results=results)
         if delay and index < len(items) - 1:
             time.sleep(delay)
     return {"results": results}
@@ -202,14 +195,14 @@ def op_token(body, context):
         names = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN")
         missing = [name for name in names if not os.getenv(name)]
         if missing:
-            raise Answer({"error": f"not configured: set {', '.join(missing)} in the function's env"}, 500)
+            raise FunctionalSkillError(f"not configured: set {', '.join(missing)} in the function's env", 500)
         try:
             response = requests.post(TOKEN_URL, timeout=30, data={
                 "client_id": os.environ["GOOGLE_CLIENT_ID"], "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
                 "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"], "grant_type": "refresh_token"})
             response.raise_for_status()
         except requests.RequestException as e:
-            raise Answer({"error": f"refreshing the token failed: {type(e).__name__}: {e}"}, 502)
+            raise FunctionalSkillError(f"refreshing the token failed: {type(e).__name__}: {e}", 502)
         reply = response.json()
         data.token, data.expires_at = reply["access_token"], int(time.time()) + int(reply.get("expires_in", 3600))
     return {"token": data.token, "expiresAt": data.expires_at}
@@ -218,8 +211,12 @@ def op_token(body, context):
 OPS = {"get": op_get, "gets": op_gets, "scrape": op_scrape, "poll": op_poll, "fan_out": op_fan_out, "token": op_token}
 
 
-class BadRequest(Exception):
-    pass
+class FunctionalSkillError(Exception):
+    """This function's error, answered with `status` (400, a bad request, unless given) and {"error": message, ...extra}."""
+    def __init__(self, message, status=400, **extra):
+        super().__init__(message)
+        self.status = status
+        self.body = {"error": message, **extra}
 
 
 _REQUIRED = object()
@@ -229,11 +226,11 @@ def _input(body, name, kind=None, default=_REQUIRED):
     """One input from the body: required unless a default is given, and of `kind` when one is given."""
     if body.get(name) is None:
         if default is _REQUIRED:
-            raise BadRequest(f"'{name}' is required")
+            raise FunctionalSkillError(f"'{name}' is required")
         return default
     value = body[name]
     if kind is not None and not isinstance(value, kind):
-        raise BadRequest(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
+        raise FunctionalSkillError(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
     return value
 
 
@@ -248,9 +245,9 @@ def _body(event):
         try:
             body = json.loads(body or b"")
         except ValueError as e:
-            raise BadRequest(f"expected a JSON body: {e}")
+            raise FunctionalSkillError(f"expected a JSON body: {e}")
     if not isinstance(body, dict):
-        raise BadRequest("expected a JSON object")
+        raise FunctionalSkillError("expected a JSON object")
     return body
 
 

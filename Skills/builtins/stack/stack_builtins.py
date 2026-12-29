@@ -18,19 +18,12 @@ def handler(context, event):
         body = _body(event)
         op = _input(body, "op", str)
         if op not in OPS:
-            raise BadRequest(f"unknown op {op!r}; one of {', '.join(sorted(OPS))}")
+            raise FunctionalSkillError(f"unknown op {op!r}; one of {', '.join(sorted(OPS))}")
         return _reply(context, OPS[op](body, context, event))
-    except Answer as answer:
-        return _reply(context, answer.body, answer.status)
-    except (BadRequest, ValueError, TypeError) as e:
+    except FunctionalSkillError as e:
+        return _reply(context, e.body, e.status)
+    except (ValueError, TypeError) as e:
         return _reply(context, {"error": str(e)}, 400)
-
-
-class Answer(Exception):
-    """A reply other than 200, from inside an operation."""
-    def __init__(self, body, status):
-        super().__init__(body.get("error"))
-        self.body, self.status = body, status
 
 
 def init_context(context):
@@ -52,7 +45,7 @@ def op_fan_out(body, context, event):
     results, missing = _fan_out(context.user_data, topic, reply_topic, target, items, shared, delay, timeout,
                                 correlation_id)
     if missing:
-        raise Answer({"error": f"no reply for items {missing} within {timeout}s", "results": results}, 504)
+        raise FunctionalSkillError(f"no reply for items {missing} within {timeout}s", 504, results=results)
     return {"results": results}
 
 
@@ -117,7 +110,7 @@ def _ends(consumer, topics):
                     TopicPartition(topic, partition), timeout=10)[1]))
     missing = set(topics) - {tp.topic for tp in ends}
     if missing:
-        raise Answer({"error": f"no such topic: {', '.join(sorted(missing))}"}, 502)
+        raise FunctionalSkillError(f"no such topic: {', '.join(sorted(missing))}", 502)
     return ends
 
 
@@ -150,8 +143,12 @@ def _header(event, name):
 OPS = {"fan_out": op_fan_out, "op_on": op_op_on}
 
 
-class BadRequest(Exception):
-    pass
+class FunctionalSkillError(Exception):
+    """This function's error, answered with `status` (400, a bad request, unless given) and {"error": message, ...extra}."""
+    def __init__(self, message, status=400, **extra):
+        super().__init__(message)
+        self.status = status
+        self.body = {"error": message, **extra}
 
 
 _REQUIRED = object()
@@ -161,11 +158,11 @@ def _input(body, name, kind=None, default=_REQUIRED):
     """One input from the body: required unless a default is given, and of `kind` when one is given."""
     if body.get(name) is None:
         if default is _REQUIRED:
-            raise BadRequest(f"'{name}' is required")
+            raise FunctionalSkillError(f"'{name}' is required")
         return default
     value = body[name]
     if kind is not None and not isinstance(value, kind):
-        raise BadRequest(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
+        raise FunctionalSkillError(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
     return value
 
 
@@ -180,9 +177,9 @@ def _body(event):
         try:
             body = json.loads(body or b"")
         except ValueError as e:
-            raise BadRequest(f"expected a JSON body: {e}")
+            raise FunctionalSkillError(f"expected a JSON body: {e}")
     if not isinstance(body, dict):
-        raise BadRequest("expected a JSON object")
+        raise FunctionalSkillError("expected a JSON object")
     return body
 
 

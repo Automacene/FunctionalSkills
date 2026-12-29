@@ -8,14 +8,16 @@ def handler(context, event):
         body = _body(event)
         op = _input(body, "op", str)
         if op not in OPERATORS:
-            raise BadRequest(f"unknown op {op!r}; one of {', '.join(OPERATORS)}")
+            raise FunctionalSkillError(f"unknown op {op!r}; one of {', '.join(OPERATORS)}")
         try:
             result = {"value": OPERATORS[op](_numbers(body))}
         except ZeroDivisionError:
-            raise BadRequest("division by zero")
+            raise FunctionalSkillError("division by zero")
         except OverflowError as e:
-            raise BadRequest(f"the result is too large: {e}")
-    except (BadRequest, ValueError, TypeError) as e:
+            raise FunctionalSkillError(f"the result is too large: {e}")
+    except FunctionalSkillError as e:
+        return _reply(context, e.body, e.status)
+    except (ValueError, TypeError) as e:
         return _reply(context, {"error": str(e)}, 400)
     return _reply(context, result)
 
@@ -24,7 +26,7 @@ def _fold(fn):
     """Apply a two-number operator left to right: a op b op c ..., which needs at least two numbers."""
     def run(values):
         if len(values) < 2:
-            raise BadRequest("this operator needs at least two values")
+            raise FunctionalSkillError("this operator needs at least two values")
         result = values[0]
         for value in values[1:]:
             result = fn(result, value)
@@ -35,26 +37,26 @@ def _fold(fn):
 def _unary(fn):
     def run(values):
         if len(values) != 1:
-            raise BadRequest("this operator takes exactly one value")
+            raise FunctionalSkillError("this operator takes exactly one value")
         return fn(values[0])
     return run
 
 
 def _power(a, b):
     if abs(b) > 10000:
-        raise BadRequest("an exponent is at most 10000")
+        raise FunctionalSkillError("an exponent is at most 10000")
     return a ** b
 
 
 def _sqrt(a):
     if a < 0:
-        raise BadRequest("sqrt of a negative number")
+        raise FunctionalSkillError("sqrt of a negative number")
     return math.sqrt(a)
 
 
 def _round(values):
     if len(values) not in (1, 2) or (len(values) == 2 and not float(values[1]).is_integer()):
-        raise BadRequest("round takes a value and, optionally, a whole number of digits")
+        raise FunctionalSkillError("round takes a value and, optionally, a whole number of digits")
     return round(values[0], int(values[1])) if len(values) == 2 else round(values[0])
 
 
@@ -85,12 +87,16 @@ OPERATORS = {
 def _numbers(body):
     values = _input(body, "values", list)
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
-        raise BadRequest("'values' must hold only numbers")
+        raise FunctionalSkillError("'values' must hold only numbers")
     return values
 
 
-class BadRequest(Exception):
-    pass
+class FunctionalSkillError(Exception):
+    """This function's error, answered with `status` (400, a bad request, unless given) and {"error": message, ...extra}."""
+    def __init__(self, message, status=400, **extra):
+        super().__init__(message)
+        self.status = status
+        self.body = {"error": message, **extra}
 
 
 _REQUIRED = object()
@@ -100,11 +106,11 @@ def _input(body, name, kind=None, default=_REQUIRED):
     """One input from the body: required unless a default is given, and of `kind` when one is given."""
     if body.get(name) is None:
         if default is _REQUIRED:
-            raise BadRequest(f"'{name}' is required")
+            raise FunctionalSkillError(f"'{name}' is required")
         return default
     value = body[name]
     if kind is not None and not isinstance(value, kind):
-        raise BadRequest(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
+        raise FunctionalSkillError(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
     return value
 
 
@@ -119,9 +125,9 @@ def _body(event):
         try:
             body = json.loads(body or b"")
         except ValueError as e:
-            raise BadRequest(f"expected a JSON body: {e}")
+            raise FunctionalSkillError(f"expected a JSON body: {e}")
     if not isinstance(body, dict):
-        raise BadRequest("expected a JSON object")
+        raise FunctionalSkillError("expected a JSON object")
     return body
 
 
