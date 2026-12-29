@@ -12,18 +12,20 @@ def handler(context, event):
         if "op" in body:
             op = _input(body, "op", str)
             if op not in OPS:
-                raise BadRequest(f"unknown op {op!r}; one of {', '.join(sorted(OPS))}")
+                raise FunctionalSkillError(f"unknown op {op!r}; one of {', '.join(sorted(OPS))}")
             return _reply(context, OPS[op](body))
         if body.get("expr") is None and body.get("fields") is None:
-            raise BadRequest("give 'op' (a named operation), 'expr' (one expression) or 'fields' (named expressions)")
+            raise FunctionalSkillError("give 'op' (a named operation), 'expr' (one expression) or 'fields' (named expressions)")
         result = {}
         if "expr" in body:
             result["value"] = evaluate(body["expr"])
         if body.get("fields") is not None:
             fields = _input(body, "fields", dict)
             result["fields"] = {name: evaluate(expr) for name, expr in fields.items()}
-    except (BadRequest, ValueError, TypeError, KeyError, IndexError) as e:
-        return _reply(context, {"error": str(e) if isinstance(e, BadRequest) else f"{type(e).__name__}: {e}"}, 400)
+    except FunctionalSkillError as e:
+        return _reply(context, e.body, e.status)
+    except (ValueError, TypeError, KeyError, IndexError) as e:
+        return _reply(context, {"error": f"{type(e).__name__}: {e}"}, 400)
     return _reply(context, result)
 
 
@@ -37,9 +39,9 @@ def evaluate(node):
             if isinstance(key, str) and key.startswith("$"):
                 name = key[1:]
                 if name not in BUILTINS:
-                    raise BadRequest(f"unknown built-in {name!r}; one of {', '.join(sorted(BUILTINS))}")
+                    raise FunctionalSkillError(f"unknown built-in {name!r}; one of {', '.join(sorted(BUILTINS))}")
                 if not isinstance(args, list):  # a lone value would be ambiguous: a list there is one argument or many
-                    raise BadRequest(f"the arguments of ${name} must be a list, such as {{\"${name}\": [...]}}")
+                    raise FunctionalSkillError(f"the arguments of ${name} must be a list, such as {{\"${name}\": [...]}}")
                 return BUILTINS[name](*[evaluate(arg) for arg in args])
         return {key: evaluate(value) for key, value in node.items()}
     if isinstance(node, list):
@@ -63,7 +65,7 @@ def _op_on(name, items, *args):
 
 def _builtin(name):
     if name not in BUILTINS:
-        raise BadRequest(f"unknown built-in {name!r}")
+        raise FunctionalSkillError(f"unknown built-in {name!r}")
     return BUILTINS[name]
 
 
@@ -193,7 +195,7 @@ def op_rows(body):
     wrap = _input(body, "wrap", str, "")
     for name, values in columns.items():
         if not isinstance(values, list):
-            raise BadRequest(f"columns.{name} must be a list, not {type(values).__name__}")
+            raise FunctionalSkillError(f"columns.{name} must be a list, not {type(values).__name__}")
     rows = []
     for i in range(max((len(values) for values in columns.values()), default=0)):
         row = {**shared, **{name: values[i] if i < len(values) else None for name, values in columns.items()}}
@@ -276,8 +278,12 @@ def op_find(body):
 OPS = {"rows": op_rows, "pluck": op_pluck, "group": op_group, "find": op_find}
 
 
-class BadRequest(Exception):
-    pass
+class FunctionalSkillError(Exception):
+    """This function's error, answered with `status` (400, a bad request, unless given) and {"error": message, ...extra}."""
+    def __init__(self, message, status=400, **extra):
+        super().__init__(message)
+        self.status = status
+        self.body = {"error": message, **extra}
 
 
 _REQUIRED = object()
@@ -287,11 +293,11 @@ def _input(body, name, kind=None, default=_REQUIRED):
     """One input from the body: required unless a default is given, and of `kind` when one is given."""
     if body.get(name) is None:
         if default is _REQUIRED:
-            raise BadRequest(f"'{name}' is required")
+            raise FunctionalSkillError(f"'{name}' is required")
         return default
     value = body[name]
     if kind is not None and not isinstance(value, kind):
-        raise BadRequest(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
+        raise FunctionalSkillError(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
     return value
 
 
@@ -306,9 +312,9 @@ def _body(event):
         try:
             body = json.loads(body or b"")
         except ValueError as e:
-            raise BadRequest(f"expected a JSON body: {e}")
+            raise FunctionalSkillError(f"expected a JSON body: {e}")
     if not isinstance(body, dict):
-        raise BadRequest("expected a JSON object")
+        raise FunctionalSkillError("expected a JSON object")
     return body
 
 

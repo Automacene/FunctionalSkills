@@ -22,9 +22,11 @@ def handler(context, event):
         body = _body(event)
         op = _input(body, "op", str)
         if op not in OPS:
-            raise BadRequest(f"unknown op {op!r}; one of {', '.join(sorted(OPS))}")
+            raise FunctionalSkillError(f"unknown op {op!r}; one of {', '.join(sorted(OPS))}")
         result = OPS[op](body)
-    except (BadRequest, ValueError, TypeError) as e:
+    except FunctionalSkillError as e:
+        return _reply(context, e.body, e.status)
+    except (ValueError, TypeError) as e:
         return _reply(context, {"error": str(e)}, 400)
     return _reply(context, result)
 
@@ -32,17 +34,17 @@ def handler(context, event):
 def op_plan(body):
     action = _input(body, "action", str)
     if action not in ACTIONS:
-        raise BadRequest(f"unknown action {action!r}; one of {', '.join(ACTIONS)}")
+        raise FunctionalSkillError(f"unknown action {action!r}; one of {', '.join(ACTIONS)}")
     namespace = _input(body, "namespace", str)
     if action in ("create", "update"):
         content, path = _input(body, "content", str, None), _input(body, "path", str, None)
         if (content is None) == (path is None):
-            raise BadRequest(f"{action}: give the memory's content or its path in object_store, one of them")
+            raise FunctionalSkillError(f"{action}: give the memory's content or its path in object_store, one of them")
         encoding = _input(body, "encoding", str, "text")
         embed = _input(body, "embed", str, None)
         if embed is None:
             if content is None or encoding != "text":
-                raise BadRequest(f"{action}: give `embed`, the text it is found by: its content is not text")
+                raise FunctionalSkillError(f"{action}: give `embed`, the text it is found by: its content is not text")
             embed = content
         params = {"namespace": namespace, "id": _input(body, "id", str), "embed": embed, "encoding": encoding,
                   "mimeType": _input(body, "mimeType", str, "text/plain"), "attributes": _input(body, "attributes", dict, {}),
@@ -67,7 +69,7 @@ def op_finish(body):
         reply = _input(body, "embedding", dict)
         vectors = reply.get("embeddings") or []
         if len(vectors) != 1 or not reply.get("model"):
-            raise BadRequest(f"the embedding service answered {len(vectors)} vectors and model {reply.get('model')!r}")
+            raise FunctionalSkillError(f"the embedding service answered {len(vectors)} vectors and model {reply.get('model')!r}")
         params.update({"embedding": vectors[0], "model": reply["model"]})
     return {"operation": _input(plan, "operation", str), "params": params}
 
@@ -80,8 +82,12 @@ def _planned(operation, params, embed=None):
 OPS = {"plan": op_plan, "finish": op_finish}
 
 
-class BadRequest(Exception):
-    pass
+class FunctionalSkillError(Exception):
+    """This function's error, answered with `status` (400, a bad request, unless given) and {"error": message, ...extra}."""
+    def __init__(self, message, status=400, **extra):
+        super().__init__(message)
+        self.status = status
+        self.body = {"error": message, **extra}
 
 
 _REQUIRED = object()
@@ -92,11 +98,11 @@ def _input(body, name, kind=None, default=_REQUIRED):
     is not given: a workflow's inputs cannot be left out, so the memory workflow's default to it."""
     if body.get(name) is None or body.get(name) == "":
         if default is _REQUIRED:
-            raise BadRequest(f"'{name}' is required")
+            raise FunctionalSkillError(f"'{name}' is required")
         return default
     value = body[name]
     if kind is not None and not isinstance(value, kind):
-        raise BadRequest(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
+        raise FunctionalSkillError(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
     return value
 
 
@@ -111,9 +117,9 @@ def _body(event):
         try:
             body = json.loads(body or b"")
         except ValueError as e:
-            raise BadRequest(f"expected a JSON body: {e}")
+            raise FunctionalSkillError(f"expected a JSON body: {e}")
     if not isinstance(body, dict):
-        raise BadRequest("expected a JSON object")
+        raise FunctionalSkillError("expected a JSON object")
     return body
 
 

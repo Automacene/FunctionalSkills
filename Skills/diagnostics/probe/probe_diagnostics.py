@@ -12,20 +12,26 @@ def handler(context, event):
             time.sleep(seconds)
             return _reply(context, {"slept": seconds})
         if mode == "raise":
-            raise RuntimeError("probe was asked to fail")
+            raise RuntimeError("probe was asked to fail")  # a crash on purpose: not FunctionalSkillError, so it is a 500
         if mode == "text":
             return context.Response(body="plain words", content_type="text/plain", status_code=200)
         if mode == "status":
             code = _input(body, "code", int, 500)
             return _reply(context, {"error": f"asked for {code}"}, code)
         result = {"echo": body}
-    except (BadRequest, ValueError, TypeError) as e:
+    except FunctionalSkillError as e:
+        return _reply(context, e.body, e.status)
+    except (ValueError, TypeError) as e:
         return _reply(context, {"error": str(e)}, 400)
     return _reply(context, result)
 
 
-class BadRequest(Exception):
-    pass
+class FunctionalSkillError(Exception):
+    """This function's error, answered with `status` (400, a bad request, unless given) and {"error": message, ...extra}."""
+    def __init__(self, message, status=400, **extra):
+        super().__init__(message)
+        self.status = status
+        self.body = {"error": message, **extra}
 
 
 _REQUIRED = object()
@@ -35,11 +41,11 @@ def _input(body, name, kind=None, default=_REQUIRED):
     """One input from the body: required unless a default is given, and of `kind` when one is given."""
     if body.get(name) is None:
         if default is _REQUIRED:
-            raise BadRequest(f"'{name}' is required")
+            raise FunctionalSkillError(f"'{name}' is required")
         return default
     value = body[name]
     if kind is not None and not isinstance(value, kind):
-        raise BadRequest(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
+        raise FunctionalSkillError(f"'{name}' must be {_KINDS.get(kind, kind)}, not {type(value).__name__}")
     return value
 
 
@@ -54,9 +60,9 @@ def _body(event):
         try:
             body = json.loads(body or b"")
         except ValueError as e:
-            raise BadRequest(f"expected a JSON body: {e}")
+            raise FunctionalSkillError(f"expected a JSON body: {e}")
     if not isinstance(body, dict):
-        raise BadRequest("expected a JSON object")
+        raise FunctionalSkillError("expected a JSON object")
     return body
 
 
