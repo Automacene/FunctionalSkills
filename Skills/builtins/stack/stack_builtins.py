@@ -61,12 +61,12 @@ def _fan_out(data, topic, reply_topic, target, items, shared, delay, timeout, co
     from confluent_kafka import Consumer
     from confluent_kafka.schema_registry.json_schema import JSONSerializer
     from confluent_kafka.serialization import MessageField, SerializationContext
+    # Every partition of the reply and failure topics (a failed item's service tells its requester there), each from
+    # its end now: assigned, not subscribed, so there is no group to join (a new group waits for the broker's first
+    # rebalance, seconds), and a reply sent from here on is read.
     consumer = Consumer({"bootstrap.servers": data.bootstrap, "group.id": f"{SOURCE}_{uuid.uuid4().hex[:8]}",
-                         "auto.offset.reset": "latest", "enable.auto.commit": False})
-    consumer.subscribe([reply_topic, FAILURES])  # a failed item's service tells its requester there, not by a reply
-    deadline = time.time() + 30
-    while not consumer.assignment() and time.time() < deadline:
-        consumer.poll(0.2)  # a reply sent before the consumer is assigned would be missed
+                         "enable.auto.commit": False})
+    consumer.assign(_ends(consumer, [reply_topic, FAILURES]))
 
     subject = topic.replace("-", "_")  # DAEGON's convention: the subject of topic a-b-c is a_b_c
     serializer = JSONSerializer(data.registry.get_latest_version(subject).schema.schema_str, data.registry,
@@ -104,6 +104,21 @@ def _fan_out(data, topic, reply_topic, target, items, shared, delay, timeout, co
     finally:
         consumer.close()
     return results, sorted(waiting.values())
+
+
+def _ends(consumer, topics):
+    """Each partition of the topics, at its end."""
+    from confluent_kafka import TopicPartition
+    ends = []
+    for topic, about in consumer.list_topics(timeout=10).topics.items():
+        if topic in topics:
+            for partition in about.partitions:
+                ends.append(TopicPartition(topic, partition, consumer.get_watermark_offsets(
+                    TopicPartition(topic, partition), timeout=10)[1]))
+    missing = set(topics) - {tp.topic for tp in ends}
+    if missing:
+        raise Answer({"error": f"no such topic: {', '.join(sorted(missing))}"}, 502)
+    return ends
 
 
 def op_op_on(body, context, event):
