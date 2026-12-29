@@ -138,3 +138,9 @@ python3 Scripts/validate.py [Skills/<category>/<skill> ...]
 
 Checks the layout and fields above, then runs each Python skill's `examples` against its handler in-process, with a
 stand-in for nuclio's context, so no nuclio is needed. Exits non-zero if anything fails.
+
+It also asks PyPI about every package a skill's `build.commands` installs with `pip install`, so a made-up name fails
+here instead of being installed (an AI can invent a plausible name, and someone can register it with malware:
+slopsquatting). A name PyPI does not have fails; so does a package first released under 90 days ago, unless
+`trusted-packages.txt` names it; one with fewer than 3 releases is a warning, and so is anything pip installs that is
+not a name (a URL, a path, `-r` file). `--offline` skips the check; without it, not reaching PyPI fails.
