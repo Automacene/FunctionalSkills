@@ -3,13 +3,22 @@
 Reports rather than throwing, so the whole corpus is checked in one pass. Exits non-zero when anything failed, so it
 works as a build step. Examples run in-process with a stand-in for nuclio's context and event, so no nuclio is needed.
 
-    python3 Scripts/validate.py [--quiet] [Skills/<category>/<skill> ...]
+It also checks every package a skill's build installs with pip against PyPI, so a made-up name (one an AI
+invented, which someone may have registered since: slopsquatting) fails the build instead of being installed. A name
+PyPI does not have fails; so does one whose first release is under PACKAGE_MIN_DAYS days old, unless
+trusted-packages.txt names it; one with fewer than PACKAGE_MIN_RELEASES releases is a warning. --offline skips it.
+
+    python3 Scripts/validate.py [--quiet] [--offline] [Skills/<category>/<skill> ...]
 """
+import datetime
 import importlib.util
 import json
 import pathlib
 import re
+import shlex
 import sys
+import urllib.error
+import urllib.request
 import yaml
 
 sys.dont_write_bytecode = True  # importing a skill to run its examples leaves no __pycache__ in Skills/
@@ -20,6 +29,10 @@ SKILLS = ROOT / "Skills"
 NAME = re.compile(r"^[a-z][a-z0-9_]{0,61}[a-z0-9]$")   # nuclio function names; _ keeps them apart from topics
 SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 TYPES = {"string", "integer", "number", "boolean", "array", "object"}
+PYPI = "https://pypi.org/pypi/{}/json"
+PACKAGE_MIN_DAYS = 90       # a package younger than this is how a squatted name looks
+PACKAGE_MIN_RELEASES = 3
+TRUSTED = ROOT / "trusted-packages.txt"   # names a person checked by hand, one a line; # starts a comment
 EXTENSIONS = {"python": ".py", "golang": ".go", "nodejs": ".js", "shell": ".sh", "ruby": ".rb", "java": ".java"}
 
 
@@ -61,6 +74,118 @@ def check_fields(fields, where, problems):
     return names
 
 
+def normalized(name):
+    """A package name as PyPI compares names (PEP 503)."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def pip_packages(command):
+    """The package names a command's `pip install`s name, and what they install that is not a name (URLs, paths,
+    requirements files)."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return [], [command]
+    names, others = [], []
+    segment = []
+    for word in words + [";"]:
+        if word not in ("&&", ";", "||", "|"):
+            segment.append(word)
+            continue
+        for start, w in enumerate(segment):
+            if w == "install" and start and segment[start - 1].rsplit("/", 1)[-1] in ("pip", "pip3"):
+                _pip_arguments(segment[start + 1:], names, others)
+                break
+        segment = []
+    return names, others
+
+
+TAKES_VALUE = {"-c", "--constraint", "-t", "--target", "--prefix", "--root", "--platform", "--python-version",
+               "--implementation", "--abi", "--progress-bar", "--trusted-host", "--src", "--cache-dir"}
+NOT_A_NAME = {"-r", "--requirement", "-e", "--editable", "-i", "--index-url", "--extra-index-url", "-f",
+              "--find-links"}   # what follows installs something this check does not read: reported, not checked
+
+
+def _pip_arguments(words, names, others):
+    words = iter(words)
+    for word in words:
+        if word.startswith("-"):
+            option = word.split("=", 1)[0]
+            if option in NOT_A_NAME:
+                others.append(word if "=" in word else f"{word} {next(words, '')}".strip())
+            elif option in TAKES_VALUE and "=" not in word:
+                next(words, None)
+            continue
+        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*([<>=!~;@].*)?$", word)
+        if match and "/" not in word:
+            names.append(match.group(1))
+        else:
+            others.append(word)
+
+
+class PyPI:
+    """What PyPI says about package names, each asked once a run."""
+
+    def __init__(self):
+        self.known, self.trusted = {}, set()
+        if TRUSTED.is_file():
+            for line in TRUSTED.read_text(encoding="utf-8").splitlines():
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    self.trusted.add(normalized(line))
+
+    def facts(self, name):
+        """None when PyPI has no such package; else (first release date, number of releases). Raises OSError."""
+        key = normalized(name)
+        if key not in self.known:
+            try:
+                with urllib.request.urlopen(PYPI.format(key), timeout=15) as response:
+                    data = json.load(response)
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+                self.known[key] = None
+            else:
+                uploads = [file["upload_time_iso_8601"] for files in data.get("releases", {}).values()
+                           for file in files if file.get("upload_time_iso_8601")]
+                releases = sum(1 for files in data.get("releases", {}).values() if files)
+                first = min(uploads) if uploads else None
+                self.known[key] = (datetime.datetime.fromisoformat(first.replace("Z", "+00:00")) if first else None,
+                                   releases)
+        return self.known[key]
+
+    def check(self, name, problems, warnings):
+        try:
+            facts = self.facts(name)
+        except OSError as e:
+            problems.append(f"package {name}: could not ask PyPI ({e}); run with --offline to skip this check")
+            return
+        if facts is None:
+            problems.append(f"package {name}: PyPI has no such package (a made-up name? check the spelling)")
+            return
+        first, releases = facts
+        trusted = normalized(name) in self.trusted
+        if first is None:
+            problems.append(f"package {name}: PyPI has no files for it")
+            return
+        age = (datetime.datetime.now(datetime.timezone.utc) - first).days
+        if age < PACKAGE_MIN_DAYS and not trusted:
+            problems.append(f"package {name}: first released {age} days ago; check it is the package meant, "
+                            f"then add it to {TRUSTED.name}")
+        elif releases < PACKAGE_MIN_RELEASES and not trusted:
+            warnings.append(f"package {name}: only {releases} release{'s' if releases != 1 else ''} on PyPI")
+
+
+def check_packages(spec, pypi, problems, warnings):
+    """Every package the build installs with pip, checked against PyPI."""
+    for command in (spec.get("build") or {}).get("commands") or []:
+        names, others = pip_packages(str(command))
+        for other in others:
+            warnings.append(f"build installs {other!r}, which is not a package name: not checked")
+        for name in names:
+            pypi.check(name, problems, warnings)
+
+
 def run_examples(doc, code_path, problems):
     spec = doc["spec"]
     module_name, function_name = spec["handler"].split(":")
@@ -94,9 +219,11 @@ def run_examples(doc, code_path, problems):
                 problems.append(f"example {index}: returned {got!r}, expected {example['output']!r}")
 
 
-def check(config):
-    """Everything wrong with one skill, as a list of sentences."""
+def check(config, pypi=None, warnings=None):
+    """Everything wrong with one skill, as a list of sentences. With pypi, its build's packages are checked too, and
+    what is doubtful but not wrong goes to warnings."""
     problems = []
+    warnings = [] if warnings is None else warnings
     try:
         doc = yaml.safe_load(config.read_text(encoding="utf-8"))
     except Exception as error:
@@ -145,6 +272,9 @@ def check(config):
         if unknown:
             problems.append(f"example {index} sends undeclared inputs: {', '.join(sorted(unknown))}")
 
+    if pypi is not None:
+        check_packages(spec, pypi, problems, warnings)
+
     others = [f for f in config.parent.glob("*.yaml") if f != config]
     if others:
         problems.append(f"more than one config in {skill}/: {', '.join(f.name for f in others)}")
@@ -152,26 +282,30 @@ def check(config):
         code = config.parent / (handler.split(":")[0] + extension)
         if not code.is_file():
             problems.append(f"no {code.name} next to the config")
-        elif extension == ".py" and spec.get("examples") and not problems:
+        elif extension == ".py" and spec.get("examples") and not [p for p in problems if not p.startswith("package ")]:
             run_examples(doc, code, problems)
     return problems
 
 
 def main(argv):
     quiet = "--quiet" in argv
+    pypi = None if "--offline" in argv else PyPI()
     folders = [pathlib.Path(a).resolve() for a in argv if not a.startswith("--")] or [SKILLS]
     configs = sorted(c for folder in folders for c in folder.rglob("*.yaml")
                      if len(c.relative_to(SKILLS).parts) == 3)
     failed = 0
     for config in configs:
-        problems = check(config)
+        warnings = []
+        problems = check(config, pypi, warnings)
         if problems:
             failed += 1
             print(f"✗ {config.relative_to(ROOT)}")
             for problem in problems:
                 print(f"    {problem}")
-        elif not quiet:
+        elif not quiet or warnings:
             print(f"✓ {config.relative_to(ROOT)}")
+        for warning in warnings:
+            print(f"    warning: {warning}")
     print(f"\n{len(configs) - failed}/{len(configs)} skills pass")
     return 1 if failed or not configs else 0
 

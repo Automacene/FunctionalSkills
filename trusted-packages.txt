@@ -1,0 +1,3 @@
+# Packages a person checked by hand, that Scripts/validate.py lets through though they are new on PyPI (first
+# released under 90 days ago) or have few releases. One name a line. Add a name only after looking at the package:
+# who publishes it, its source, that it is the one meant. A name PyPI does not have fails whatever this file says.
