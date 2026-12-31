@@ -22,7 +22,7 @@ def handler(context, event):
         return _reply(context, OPS[op](body, context, event))
     except FunctionalSkillError as e:
         return _reply(context, e.body, e.status)
-    except (ValueError, TypeError) as e:
+    except (ValueError, TypeError, KeyError, IndexError) as e:
         return _reply(context, {"error": str(e)}, 400)
 
 
@@ -57,16 +57,16 @@ def _fan_out(data, topic, reply_topic, target, items, shared, delay, timeout, co
     # Every partition of the reply and failure topics (a failed item's service tells its requester there), each from
     # its end now: assigned, not subscribed, so there is no group to join (a new group waits for the broker's first
     # rebalance, seconds), and a reply sent from here on is read.
-    consumer = Consumer({"bootstrap.servers": data.bootstrap, "group.id": f"{SOURCE}_{uuid.uuid4().hex[:8]}",
-                         "enable.auto.commit": False})
-    consumer.assign(_ends(consumer, [reply_topic, FAILURES]))
-
     subject = topic.replace("-", "_")  # DAEGON's convention: the subject of topic a-b-c is a_b_c
     serializer = JSONSerializer(data.registry.get_latest_version(subject).schema.schema_str, data.registry,
                                 conf={"auto.register.schemas": False, "use.latest.version": True,
                                       "subject.name.strategy": lambda ctx, name: subject})
+    # librdkafka wants a group.id even for a consumer that only assigns; it never joins it
+    consumer = Consumer({"bootstrap.servers": data.bootstrap, "group.id": f"{SOURCE}_{uuid.uuid4().hex[:8]}",
+                         "enable.auto.commit": False})
     waiting, results = {}, [None] * len(items)
     try:
+        consumer.assign(_ends(consumer, [reply_topic, FAILURES]))
         for index, item in enumerate(items):
             call_id = str(uuid.uuid4())
             waiting[call_id] = index
@@ -84,19 +84,31 @@ def _fan_out(data, topic, reply_topic, target, items, shared, delay, timeout, co
             message = consumer.poll(1.0)
             if message is None or message.error():
                 continue
+            # A message these cannot read is someone else's (the topics are shared): it is passed over, and the
+            # replies collected so far are kept
             if message.topic() == FAILURES:  # plain JSON, for every requester: only this call's matter
-                failure = json.loads(message.value())
+                failure = _json(message.value())
                 index = waiting.pop(failure.get("callId"), None)
                 if index is not None:
                     results[index] = {"error": {key: failure.get(key) for key in ("category", "message", "source")}}
                 continue
-            reply = json.loads(message.value()[5:])  # skip the schema registry's 5-byte header
-            index = waiting.pop((reply.get("metadata") or {}).get("callId"), None)
+            reply = _json(message.value()[5:])  # skip the schema registry's 5-byte header
+            metadata = reply.get("metadata")
+            index = waiting.pop(metadata.get("callId") if isinstance(metadata, dict) else None, None)
             if index is not None:
                 results[index] = reply
     finally:
         consumer.close()
     return results, sorted(waiting.values())
+
+
+def _json(value):
+    """A message's JSON object; an empty one when it is not one."""
+    try:
+        read = json.loads(value)
+    except (ValueError, TypeError):
+        return {}
+    return read if isinstance(read, dict) else {}
 
 
 def _ends(consumer, topics):

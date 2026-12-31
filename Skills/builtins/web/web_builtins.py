@@ -20,7 +20,7 @@ def handler(context, event):
         return _reply(context, OPS[op](body, context))
     except FunctionalSkillError as e:
         return _reply(context, e.body, e.status)
-    except (ValueError, TypeError) as e:
+    except (ValueError, TypeError, KeyError, IndexError) as e:
         return _reply(context, {"error": str(e)}, 400)
 
 

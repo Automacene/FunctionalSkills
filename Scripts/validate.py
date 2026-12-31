@@ -3,10 +3,15 @@
 Reports rather than throwing, so the whole corpus is checked in one pass. Exits non-zero when anything failed, so it
 works as a build step. Examples run in-process with a stand-in for nuclio's context and event, so no nuclio is needed.
 
-It also checks every package a skill's build installs with pip against PyPI, so a made-up name (one an AI
+It also checks each package name a skill's build gives `pip install` against PyPI, so a made-up name (one an AI
 invented, which someone may have registered since: slopsquatting) fails the build instead of being installed. A name
 PyPI does not have fails; so does one whose first release is under PACKAGE_MIN_DAYS days old, unless
-trusted-packages.txt names it; one with fewer than PACKAGE_MIN_RELEASES releases is a warning. --offline skips it.
+trusted-packages.txt names it; one with fewer than PACKAGE_MIN_RELEASES releases is a warning. When PyPI cannot be
+reached, a name trusted-packages.txt lists passes with a warning and any other fails. --offline skips the check.
+
+What it does not check, each reported as a warning or left alone: requirements files, editable installs, URLs and
+paths (warnings); names installed with -i/--index-url/--extra-index-url (warnings: another index serves them);
+the dependencies of what is installed, and the version a specifier picks (a new release of a known name passes).
 
     python3 Scripts/validate.py [--quiet] [--offline] [Skills/<category>/<skill> ...]
 """
@@ -100,27 +105,39 @@ def pip_packages(command):
     return names, others
 
 
+# pip install's options that take a value (pip 24): the value is not a package name
 TAKES_VALUE = {"-c", "--constraint", "-t", "--target", "--prefix", "--root", "--platform", "--python-version",
-               "--implementation", "--abi", "--progress-bar", "--trusted-host", "--src", "--cache-dir"}
-NOT_A_NAME = {"-r", "--requirement", "-e", "--editable", "-i", "--index-url", "--extra-index-url", "-f",
-              "--find-links"}   # what follows installs something this check does not read: reported, not checked
+               "--implementation", "--abi", "--progress-bar", "--trusted-host", "--src", "--cache-dir",
+               "--only-binary", "--no-binary", "--upgrade-strategy", "--timeout", "--retries", "--proxy", "--log",
+               "--log-file", "--cert", "--client-cert", "--python", "--config-settings", "-C", "--report",
+               "--global-option", "--exists-action", "--keyring-provider", "--use-feature", "--use-deprecated",
+               "--resume-retries", "--group"}
+NOT_A_NAME = {"-r", "--requirement", "-e", "--editable", "-f", "--find-links"}
+# what follows installs something this check does not read: reported, not checked
+OTHER_INDEX = {"-i", "--index-url", "--extra-index-url"}
+# names then come from another index too, which PyPI says nothing of: reported, and not asked of PyPI
 
 
 def _pip_arguments(words, names, others):
+    named = []
     words = iter(words)
     for word in words:
         if word.startswith("-"):
             option = word.split("=", 1)[0]
-            if option in NOT_A_NAME:
+            if option in NOT_A_NAME or option in OTHER_INDEX:
                 others.append(word if "=" in word else f"{word} {next(words, '')}".strip())
             elif option in TAKES_VALUE and "=" not in word:
                 next(words, None)
             continue
         match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*([<>=!~;@].*)?$", word)
         if match and "/" not in word:
-            names.append(match.group(1))
+            named.append(match.group(1))
         else:
             others.append(word)
+    if any(other.split("=", 1)[0].split(" ", 1)[0] in OTHER_INDEX for other in others):
+        others.extend(f"{name} (from an index other than PyPI)" for name in named)
+    else:
+        names.extend(named)
 
 
 class PyPI:
@@ -155,16 +172,20 @@ class PyPI:
         return self.known[key]
 
     def check(self, name, problems, warnings):
+        trusted = normalized(name) in self.trusted
         try:
             facts = self.facts(name)
         except OSError as e:
-            problems.append(f"package {name}: could not ask PyPI ({e}); run with --offline to skip this check")
+            if trusted:  # vetted already: a machine that cannot reach PyPI still builds it
+                warnings.append(f"package {name}: could not ask PyPI ({e}); it is in {TRUSTED.name}")
+            else:
+                problems.append(f"package {name}: could not ask PyPI ({e}); add it to {TRUSTED.name} once it is "
+                                f"checked, or run with --offline to skip this check")
             return
         if facts is None:
             problems.append(f"package {name}: PyPI has no such package (a made-up name? check the spelling)")
             return
         first, releases = facts
-        trusted = normalized(name) in self.trusted
         if first is None:
             problems.append(f"package {name}: PyPI has no files for it")
             return
